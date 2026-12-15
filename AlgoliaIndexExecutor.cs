@@ -5,9 +5,13 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Globalization;
-using Umbraco.Cms.Core.Media.EmbedProviders;
 using Umbraco.Cms.Core.Models;
-using Umbraco.Cms.Core.PropertyEditors;
+#if NET11_0_OR_GREATER
+using Umbraco.Cms.Core.Search.Indexing;
+using PropertyIndexingCollection = Umbraco.Cms.Core.Search.Indexing.Collection.PropertyValueHandlerCollection;
+#else
+using PropertyIndexingCollection = Umbraco.Cms.Core.PropertyEditors.PropertyEditorCollection;
+#endif
 using Umbraco.Cms.Core.Routing;
 using Umbraco.Cms.Core.Services;
 using Umbraco.Cms.Core.Web;
@@ -25,7 +29,7 @@ internal sealed class AlgoliaIndexExecutor
 	private readonly IReadOnlyList<IAlgoliaPropertyValueConverter> _propConverters;
 	private readonly IContentService _contentService;
 	private readonly IServiceProvider _serviceProvider;
-	private readonly PropertyEditorCollection _propertyEditorsCollection;
+	private readonly PropertyIndexingCollection _propertyIndexing;
 	private readonly IContentTypeService _contentTypeService;
 	private readonly IPublishedUrlProvider _urlProvider;
 	private readonly IUmbracoContextFactory _umbracoContextFactory;
@@ -39,7 +43,7 @@ internal sealed class AlgoliaIndexExecutor
 		IOptions<AlgoliaConfig> config,
 		IContentService contentService,
 		IServiceProvider serviceProvider,
-		PropertyEditorCollection propertyEditorsCollection,
+		PropertyIndexingCollection propertyIndexing,
 		IContentTypeService contentTypeService,
 		IPublishedUrlProvider urlProvider,
 		IUmbracoContextFactory umbracoContextFactory,
@@ -59,7 +63,7 @@ internal sealed class AlgoliaIndexExecutor
 						  .OrderBy(c => c.Order).ToList();
 		_contentService = contentService;
 		_serviceProvider = serviceProvider;
-		_propertyEditorsCollection = propertyEditorsCollection;
+		_propertyIndexing = propertyIndexing;
 		_contentTypeService = contentTypeService;
 		_urlProvider = urlProvider;
 		_umbracoContextFactory = umbracoContextFactory;
@@ -80,7 +84,7 @@ internal sealed class AlgoliaIndexExecutor
 
 		var allCultures = await GetAllCulturesAsync();
 
-		var contentTypeDictionary = await GetContentTypesAsync();
+		var readProperty = CreatePropertyReader(allCultures);
 		var documentsByIndexName = new Dictionary<string, List<AlgoliaDocument>>(StringComparer.OrdinalIgnoreCase);
 
 		foreach (var index in indexes)
@@ -150,8 +154,7 @@ internal sealed class AlgoliaIndexExecutor
 								culture,
 								index.IndexName,
 								allowedProps,
-								allCultures,
-								contentTypeDictionary
+								readProperty
 							);
 						})
 						.OfType<AlgoliaDocument>()
@@ -206,7 +209,7 @@ internal sealed class AlgoliaIndexExecutor
 
 		var allCultures = await GetAllCulturesAsync();
 
-		var contentTypeDictionary = await GetContentTypesAsync();
+		var readProperty = CreatePropertyReader(allCultures);
 
 		foreach (var index in _config.Indexes)
 		{
@@ -234,7 +237,7 @@ internal sealed class AlgoliaIndexExecutor
 				var distinct = list.DistinctBy(x => x.Id).ToList();
 				if (distinct.Count == 0) continue;
 
-				await UpsertByNodesByCultureAsync(distinct, culture, index, allCultures, contentTypeDictionary,  ct);
+				await UpsertByNodesByCultureAsync(distinct, culture, index, readProperty, ct);
 			}
 
 			foreach (var (culture, keySet) in entitiesToDeleteByCulture)
@@ -304,7 +307,7 @@ internal sealed class AlgoliaIndexExecutor
 		}
 	}
 
-	private async Task UpsertByNodesByCultureAsync(IEnumerable<IContent> nodes, string culture, AlgoliaIndex index, IEnumerable<string> availableCultures, IDictionary<Guid, IContentType> contentTypeDictionary, CancellationToken ct)
+	private async Task UpsertByNodesByCultureAsync(IEnumerable<IContent> nodes, string culture, AlgoliaIndex index, Func<AlgoliaPropertyContext, object?> readProperty, CancellationToken ct)
 	{
 		var docs = new List<AlgoliaDocument>();
 
@@ -333,7 +336,7 @@ internal sealed class AlgoliaIndexExecutor
 
 			try
 			{
-				doc = MapAndEnrichForCulture(node, culture, index.IndexName, allowedProps, availableCultures, contentTypeDictionary);
+				doc = MapAndEnrichForCulture(node, culture, index.IndexName, allowedProps, readProperty);
 			}
 			catch (Exception ex)
 			{
@@ -380,8 +383,7 @@ internal sealed class AlgoliaIndexExecutor
 	string? culture,
 	string baseIndexName,
 	Dictionary<string, AlgoliaFieldTransform> allowedProps,
-	IEnumerable<string> availableCultures,
-	IDictionary<Guid, IContentType> contentTypeDictionary)
+	Func<AlgoliaPropertyContext, object?> readProperty)
 	{
 		using var contextReference = _umbracoContextFactory.EnsureUmbracoContext();
 
@@ -413,10 +415,8 @@ internal sealed class AlgoliaIndexExecutor
 
 			var propCulture = prop.PropertyType.Variations.VariesByCulture() ? culture : null;
 
-			var value = ReadPropertyValue(prop, propCulture, availableCultures, contentTypeDictionary);
-
 			var ctx = new AlgoliaPropertyContext(c, prop, propCulture, culture, baseIndexName);
-			var converted = ConvertProperty(ctx, value);
+			var converted = ConvertProperty(ctx, readProperty(ctx));
 
 			if (HasIndexableValue(converted))
 				doc.TryAddField(alias, converted!);
@@ -447,10 +447,9 @@ internal sealed class AlgoliaIndexExecutor
 		string? culture,
 		string baseIndexName,
 		Dictionary<string, AlgoliaFieldTransform> allowedProps,
-		IEnumerable<string> availableCultures,
-		IDictionary<Guid, IContentType> contentTypeDictionary)
+		Func<AlgoliaPropertyContext, object?> readProperty)
 	{
-		var doc = MapDocument(content, culture, baseIndexName, allowedProps, availableCultures, contentTypeDictionary);
+		var doc = MapDocument(content, culture, baseIndexName, allowedProps, readProperty);
 		if (doc is null || _enrichers.Count == 0) return doc;
 
 		var ctx = new AlgoliaEnrichmentContext(
@@ -486,9 +485,50 @@ internal sealed class AlgoliaIndexExecutor
 			_ => true
 		};
 
+	private Func<AlgoliaPropertyContext, object?> CreatePropertyReader(string[] cultures)
+	{
+#if NET11_0_OR_GREATER
+		return ReadPropertyValue;
+#else
+		var contentTypes = _cache.GetOrCreate("umbraco:contenttypes:byKey", entry =>
+		{
+			entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(5);
+			return _contentTypeService.GetAll().ToDictionary(x => x.Key);
+		})!;
+		return ctx => ReadPropertyValue(ctx.Property, ctx.PropCulture, cultures, contentTypes);
+#endif
+	}
+
+#if NET11_0_OR_GREATER
+	private object? ReadPropertyValue(AlgoliaPropertyContext ctx)
+	{
+		var handler = _propertyIndexing.GetPropertyValueHandler(ctx.Property.PropertyType);
+		if (handler is null)
+			return ctx.Property.GetValue(ctx.PropCulture, published: true)?.ToString();
+
+		// An invariant block can contain fields for several cultures on a variant page.
+		var fields = handler.GetIndexFields(ctx.Property, ctx.PropCulture, null, true, ctx.Content)
+			.Where(field => field.Segment is null && (field.Culture is null ||
+				string.Equals(field.Culture, ctx.NodeCulture, StringComparison.OrdinalIgnoreCase)));
+
+		return string.Join(' ', fields.SelectMany(field => GetValues(field.Value)));
+	}
+
+	private static IEnumerable<string> GetValues(IndexValue value)
+	{
+		foreach (var text in value.TextsR1 ?? []) yield return text;
+		foreach (var text in value.TextsR2 ?? []) yield return text;
+		foreach (var text in value.TextsR3 ?? []) yield return text;
+		foreach (var text in value.Texts ?? []) yield return text;
+		foreach (var keyword in value.Keywords ?? []) yield return keyword;
+		foreach (var number in value.Integers ?? []) yield return number.ToString(CultureInfo.InvariantCulture);
+		foreach (var number in value.Decimals ?? []) yield return number.ToString(CultureInfo.InvariantCulture);
+		foreach (var date in value.DateTimeOffsets ?? []) yield return date.ToString("O", CultureInfo.InvariantCulture);
+	}
+#else
 	private object? ReadPropertyValue(IProperty property, string? culture, IEnumerable<string> availableCultures, IDictionary<Guid, IContentType> contentTypeDictionary)
 	{
-		var propertyEditor = _propertyEditorsCollection.FirstOrDefault(p => p.Alias == property.PropertyType.PropertyEditorAlias);
+		var propertyEditor = _propertyIndexing.FirstOrDefault(p => p.Alias == property.PropertyType.PropertyEditorAlias);
 		if (propertyEditor == null)
 		{
 			return default;
@@ -515,6 +555,8 @@ internal sealed class AlgoliaIndexExecutor
 
 		return returnValue;
 	}
+#endif
+
 	private async Task<string[]> GetAllCulturesAsync()
 	{
 		return await _cache.GetOrCreateAsync("umbraco:languages:all", async entry =>
@@ -533,20 +575,6 @@ internal sealed class AlgoliaIndexExecutor
 				.Distinct(StringComparer.OrdinalIgnoreCase)
 				.ToArray();
 		}) ?? Array.Empty<string>();
-	}
-
-	private Task<Dictionary<Guid, IContentType>> GetContentTypesAsync()
-	{
-		return _cache.GetOrCreateAsync("umbraco:contenttypes:byKey", entry =>
-		{
-			entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(5);
-
-			var dict = _contentTypeService
-				.GetAll()
-				.ToDictionary(x => x.Key);
-
-			return Task.FromResult(dict)!;
-		})!;
 	}
 
 	internal readonly record struct ConfiguredField(string Alias, AlgoliaFieldTransform Transform)

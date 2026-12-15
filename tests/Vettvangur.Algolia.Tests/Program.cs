@@ -7,6 +7,15 @@ using Moq;
 using Umbraco.Cms.Core.Configuration.Models;
 using Umbraco.Cms.Core.Models;
 using Umbraco.Cms.Core.PropertyEditors;
+#if NET11_0_OR_GREATER
+using Microsoft.Extensions.Logging.Abstractions;
+using Umbraco.Cms.Core;
+using Umbraco.Cms.Core.PublishedCache;
+using Umbraco.Cms.Core.Web;
+using Vettvangur.Algolia.Converters;
+using Umbraco.Cms.Core.Search.Indexing;
+using Umbraco.Cms.Core.Search.Indexing.Collection;
+#endif
 using Umbraco.Cms.Core.Services;
 using Umbraco.Cms.Core.Strings;
 using Umbraco.Cms.Infrastructure.Serialization;
@@ -44,6 +53,95 @@ var helper = new DefaultShortStringHelper(new DefaultShortStringHelperConfig());
 var nestedPropertyType = new PropertyType(helper, "Umbraco.TextBox", ValueStorageType.Nvarchar, "content") { SupportsPublishing = true };
 var blockType = new ContentType(helper, -1) { Key = Guid.NewGuid(), Alias = "textBlock" };
 blockType.AddPropertyType(nestedPropertyType);
+var textEditor = new Mock<IDataEditor>();
+textEditor.SetupGet(editor => editor.Alias).Returns("Umbraco.TextBox");
+var editors = new List<IDataEditor> { textEditor.Object };
+var collection = new PropertyEditorCollection(new DataEditorCollection(() => editors));
+var serializer = new SystemTextJsonSerializer(new DefaultJsonSerializerEncoderFactory());
+var readMethod = executorType.GetMethod("ReadPropertyValue", BindingFlags.NonPublic | BindingFlags.Instance)!;
+var variant = MakeProperty("is-IS", "Variant text");
+var invariant = MakeProperty(null, "Invariant text");
+
+#if NET11_0_OR_GREATER
+var contentTypeService = new Mock<IContentTypeService>();
+contentTypeService.Setup(service => service.GetMany(It.IsAny<IEnumerable<Guid>>())).Returns([blockType]);
+var content = Mock.Of<IContent>(c => c.ContentType.Variations == ContentVariation.Culture);
+var handlers = new List<IPropertyValueHandler>();
+var handlerCollection = new PropertyValueHandlerCollection(() => handlers);
+using var handlerServices = new ServiceCollection()
+    .AddLogging()
+    .AddSingleton<Umbraco.Cms.Core.Serialization.IJsonSerializer>(serializer)
+    .AddSingleton(contentTypeService.Object)
+    .AddSingleton(Mock.Of<IElementService>())
+    .AddSingleton(collection)
+    .AddSingleton(handlerCollection)
+    .AddSingleton(Options.Create(new IndexingSettings()))
+    .BuildServiceProvider();
+foreach (var name in new[] { "PlainStringPropertyValueHandler", "BlockListPropertyValueHandler", "MultipleDocumentPickerPropertyValueHandler" })
+{
+    var type = typeof(SystemTextJsonSerializer).Assembly.GetType($"Umbraco.Cms.Infrastructure.Search.PropertyValueHandlers.{name}", true)!;
+    handlers.Add((IPropertyValueHandler)ActivatorUtilities.CreateInstance(handlerServices, type));
+}
+var custom = new Mock<IPropertyValueHandler>();
+custom.Setup(h => h.CanHandle(It.Is<IPropertyType>(p => p.PropertyEditorAlias == "Test.Custom"))).Returns(true);
+handlers.Add(custom.Object);
+SetField("_propertyIndexing", handlerCollection);
+
+object? Read(IProperty property, string? culture) =>
+    readMethod.Invoke(executor, [new AlgoliaPropertyContext(content, property, culture, "is-IS", "SearchIndex")]);
+
+Assert(Read(variant, "is-IS") as string == "Variant text", "Variant block text.");
+Assert(Read(invariant, null) as string == "Invariant text", "Invariant block text.");
+Console.WriteLine("PASS: Umbraco 19 handlers extract published variant and invariant block text.");
+
+var keys = new[] { Guid.NewGuid(), Guid.NewGuid() };
+var picker = new Property(new PropertyType(helper, Constants.PropertyEditors.Aliases.MultipleDocumentPicker, ValueStorageType.Ntext, "pages") { SupportsPublishing = true });
+picker.SetValue(System.Text.Json.JsonSerializer.Serialize(keys));
+picker.PublishValues();
+var pickerContext = new AlgoliaPropertyContext(content, picker, null, "is-IS", "SearchIndex");
+var contextFactory = new Mock<IUmbracoContextFactory>();
+var contentCache = new Mock<IPublishedContentCache>();
+var mediaCache = new Mock<IPublishedMediaCache>();
+var context = Mock.Of<IUmbracoContext>(c => c.Content == contentCache.Object && c.Media == mediaCache.Object);
+contextFactory.Setup(f => f.EnsureUmbracoContext()).Returns(() => new UmbracoContextReference(context, false, Mock.Of<IUmbracoContextAccessor>()));
+var pickerConverter = new ContentPickerConverter(contextFactory.Object, NullLogger<ContentPickerConverter>.Instance);
+Assert(pickerConverter.CanHandle(pickerContext), "Multiple document picker is recognized.");
+pickerConverter.Convert(pickerContext, Read(picker, null));
+foreach (var key in keys) contentCache.Verify(c => c.GetById(key), Times.Once);
+
+var media = new Property(new PropertyType(helper, Constants.PropertyEditors.Aliases.SingleMediaPicker, ValueStorageType.Ntext, "image") { SupportsPublishing = true });
+media.SetValue(System.Text.Json.JsonSerializer.Serialize(new[] { new { mediaKey = keys[0] } }));
+media.PublishValues();
+media.SetValue(System.Text.Json.JsonSerializer.Serialize(new[] { new { mediaKey = keys[1] } }));
+var mediaContext = pickerContext with { Property = media };
+var mediaConverter = new MediaPickerConverter(contextFactory.Object, NullLogger<MediaPickerConverter>.Instance);
+Assert(mediaConverter.CanHandle(mediaContext), "Single media picker is recognized.");
+mediaConverter.Convert(mediaContext, null);
+mediaCache.Verify(c => c.GetById(keys[0]), Times.Once);
+mediaCache.Verify(c => c.GetById(keys[1]), Times.Never);
+Console.WriteLine("PASS: document and media pickers resolve published selections.");
+
+var customProperty = new Property(new PropertyType(helper, "Test.Custom", ValueStorageType.Ntext, "custom"));
+custom.Setup(h => h.GetIndexFields(customProperty, null, null, true, content)).Returns([
+    new IndexField("custom", new IndexValue { Texts = ["Shared"] }, null, null),
+    new IndexField("custom", new IndexValue { Texts = ["English"] }, "en-US", null),
+    new IndexField("custom", new IndexValue { TextsR1 = ["Title"], Texts = ["Body"], Keywords = ["Tag"],
+        Integers = [42], Decimals = [1.25m] }, "is-is", null)
+]);
+Assert(Read(customProperty, null) as string == "Shared Title Body Tag 42 1.25", "Only shared and matching fields are indexed.");
+var date = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+custom.Setup(h => h.GetIndexFields(customProperty, null, null, true, content)).Returns([
+    new IndexField("custom", new IndexValue { DateTimeOffsets = [date] }, null, null)
+]);
+var toUnix = executorType.GetMethod("TryToUnix", BindingFlags.NonPublic | BindingFlags.Static)!;
+Assert((long?)toUnix.Invoke(null, [Read(customProperty, null), false]) == date.ToUnixTimeSeconds(), "Date transform.");
+var unhandled = new Property(new PropertyType(helper, "Test.Unhandled", ValueStorageType.Ntext, "unhandled") { SupportsPublishing = true });
+unhandled.SetValue("Published");
+unhandled.PublishValues();
+unhandled.SetValue("Draft");
+Assert(Read(unhandled, null) as string == "Published", "Fallback only reads the published value.");
+Console.WriteLine("PASS: custom fields retain shared and matching language values and support Unix dates.");
+#else
 var contentTypes = new Dictionary<Guid, IContentType> { [blockType.Key] = blockType };
 var textFactory = new Mock<IPropertyIndexValueFactory>();
 textFactory.Setup(factory => factory.GetIndexValues(
@@ -52,12 +150,7 @@ textFactory.Setup(factory => factory.GetIndexValues(
     .Returns((IProperty property, string? culture, string? segment, bool published,
         IEnumerable<string> availableCultures, IDictionary<Guid, IContentType> dictionary) =>
         new[] { new IndexValue { FieldName = property.Alias, Culture = culture, Values = new[] { property.GetValue(culture, segment, published) } } });
-var textEditor = new Mock<IDataEditor>();
-textEditor.SetupGet(editor => editor.Alias).Returns("Umbraco.TextBox");
 textEditor.SetupGet(editor => editor.PropertyIndexValueFactory).Returns(textFactory.Object);
-var editors = new List<IDataEditor> { textEditor.Object };
-var collection = new PropertyEditorCollection(new DataEditorCollection(() => editors));
-var serializer = new SystemTextJsonSerializer(new DefaultJsonSerializerEncoderFactory());
 var indexingOptions = new Mock<IOptionsMonitor<IndexingSettings>>();
 indexingOptions.SetupGet(options => options.CurrentValue).Returns(new IndexingSettings());
 var blockFactoryType = typeof(BlockListPropertyEditor).Assembly.GetType("Umbraco.Cms.Core.PropertyEditors.BlockValuePropertyIndexValueFactory", true)!;
@@ -66,13 +159,11 @@ var blockEditor = new Mock<IDataEditor>();
 blockEditor.SetupGet(editor => editor.Alias).Returns("Umbraco.BlockList");
 blockEditor.SetupGet(editor => editor.PropertyIndexValueFactory).Returns(blockFactory);
 editors.Add(blockEditor.Object);
-SetField("_propertyEditorsCollection", collection);
+SetField("_propertyIndexing", collection);
 
 // The actual Umbraco factory mutates shared block metadata when indexing a variant parent.
-var variant = MakeProperty("is-IS", "Variant text");
 blockFactory.GetIndexValues(variant, "is-IS", null, true, cultures, contentTypes).ToList();
 Assert(nestedPropertyType.Variations == ContentVariation.Culture, "Fixture reproduces metadata promotion.");
-var invariant = MakeProperty(null, "Invariant text");
 try
 {
     blockFactory.GetIndexValues(invariant, null, null, true, Array.Empty<string>(), contentTypes).ToList();
@@ -83,7 +174,6 @@ catch (NullReferenceException)
     Console.WriteLine("PASS: legacy empty-culture case reproduces the real Umbraco block extraction crash.");
 }
 
-var readMethod = executorType.GetMethod("ReadPropertyValue", BindingFlags.NonPublic | BindingFlags.Instance)!;
 var value = readMethod.Invoke(executor, new object?[] { invariant, null, cultures, contentTypes });
 Assert(value?.ToString()?.Contains("Invariant text", StringComparison.Ordinal) == true, "Invariant text survives variant-first indexing.");
 Console.WriteLine("PASS: corrected cultures preserve invariant block text after variant indexing.");
@@ -95,6 +185,8 @@ Assert(value?.ToString()?.Contains("Invariant text", StringComparison.Ordinal) =
 value = readMethod.Invoke(executor, new object?[] { variant, "is-IS", cultures, contentTypes });
 Assert(value?.ToString()?.Contains("Variant text", StringComparison.Ordinal) == true, "Variant text after invariant indexing.");
 Console.WriteLine("PASS: invariant-first and variant-second block extraction retain their text.");
+
+#endif
 
 Property MakeProperty(string? culture, string text)
 {

@@ -20,6 +20,7 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
+            11.0.x
 
       - name: Restore locked dependencies
         run: dotnet restore --locked-mode
@@ -34,12 +35,14 @@ jobs:
         run: |
           dotnet run --project tests/Vettvangur.Algolia.Tests -c Release -f net8.0 -p:GeneratePackageOnBuild=false
           dotnet run --project tests/Vettvangur.Algolia.Tests -c Release -f net10.0 -p:GeneratePackageOnBuild=false
+          dotnet run --project tests/Vettvangur.Algolia.Tests -c Release -f net11.0 -p:GeneratePackageOnBuild=false
 
       - name: Verify package assets
         shell: bash
         run: |
           unzip -l ./artifacts/*.nupkg | grep -q 'lib/net8.0/Vettvangur.Algolia.dll'
           unzip -l ./artifacts/*.nupkg | grep -q 'lib/net10.0/Vettvangur.Algolia.dll'
+          unzip -l ./artifacts/*.nupkg | grep -q 'lib/net11.0/Vettvangur.Algolia.dll'
 
       - name: Build against Umbraco 18
         run: |

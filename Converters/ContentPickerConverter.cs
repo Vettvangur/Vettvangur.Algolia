@@ -23,6 +23,7 @@ public sealed class ContentPickerConverter : IAlgoliaPropertyValueConverter
 	{
 		var editor = ctx.Property.PropertyType.PropertyEditorAlias;
 		return editor.Equals("Umbraco.ContentPicker", StringComparison.OrdinalIgnoreCase)
+			|| editor.Equals("Umbraco.DocumentPicker.Multiple", StringComparison.OrdinalIgnoreCase)
 			|| editor.Equals("Umbraco.MultiNodeTreePicker", StringComparison.OrdinalIgnoreCase);
 	}
 

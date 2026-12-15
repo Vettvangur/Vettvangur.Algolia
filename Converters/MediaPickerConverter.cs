@@ -23,6 +23,7 @@ public sealed class MediaPickerConverter : IAlgoliaPropertyValueConverter
 
 	public bool CanHandle(AlgoliaPropertyContext ctx)
 		=> string.Equals(ctx.Property.PropertyType.PropertyEditorAlias, "Umbraco.MediaPicker3", StringComparison.OrdinalIgnoreCase)
+		|| string.Equals(ctx.Property.PropertyType.PropertyEditorAlias, "Umbraco.MediaPicker.Single", StringComparison.OrdinalIgnoreCase)
 		|| string.Equals(ctx.Property.PropertyType.PropertyEditorAlias, "Umbraco.MediaPicker", StringComparison.OrdinalIgnoreCase);
 
 	public object? Convert(AlgoliaPropertyContext ctx, object? source)
@@ -36,7 +37,7 @@ public sealed class MediaPickerConverter : IAlgoliaPropertyValueConverter
 
 			if (cache is null) return null;
 
-			var value = ctx.Property.GetValue(ctx.PropCulture)?.ToString();
+			var value = ctx.Property.GetValue(ctx.PropCulture, published: true)?.ToString();
 
 			if (string.IsNullOrEmpty(value)) return null;
 

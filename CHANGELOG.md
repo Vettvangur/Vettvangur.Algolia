@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.0](https://github.com/Vettvangur/Vettvangur.Algolia/compare/Vettvangur.Algolia-v1.12.1...Vettvangur.Algolia-v1.13.0) (2026-12-15)
+
+
+### Features
+
+* **algolia:** support Umbraco 19 ([eb31e83](https://github.com/Vettvangur/Vettvangur.Algolia/commit/eb31e830e0315b67fc2ad171de17ffce6c41e90f))
+
 ## [1.12.1](https://github.com/Vettvangur/Vettvangur.Algolia/compare/Vettvangur.Algolia-v1.12.0...Vettvangur.Algolia-v1.12.1) (2026-11-06)
 
 
